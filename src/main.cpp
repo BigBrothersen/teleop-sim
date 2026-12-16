@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <string_view>
 
+#include "../include/arm_kinematics.hpp"
+
 static bool known_scenario(std::string_view name) {
     for (std::string_view s : {"nominal", "unreachable", "nan", "stall"})
         if (name == s) return true;
