@@ -169,7 +169,7 @@ struct StepResult {
 // Steps a joint from 0 to target_rad for `steps` cycles. During the first
 // `blocked_steps` cycles the PID runs but the joint cannot move.
 static StepResult run_step(const PidConfig& pc, double target_rad, int steps, int blocked_steps = 0) {
-    Joint joint(0.01, 0.05, 1.0);   // j, b, load
+    Joint joint(0.01, 0.05, 1.0);   // kJ, kB, load
     Pid pid(pc);
 
     const double theta_0 = joint.theta;
@@ -545,6 +545,100 @@ static void test_periodic_loop_bad_config() {
     }
 }
 
+constexpr double kJ = 0.01;
+constexpr double kB = 0.05;
+constexpr double kLoad = 1.0;
+
+static void test_simarm_under_load() {
+    std::array<Joint, 2> joints = {Joint{kJ, kB, kLoad}, Joint{kJ, kB, kLoad}};
+    std::array<double, 2> torque = {0, 0};
+    SimArmIO arm(joints, torque, false);
+    std::size_t kCycles = 1000;
+    arm.write(std::array<double, 2> {kLoad, kLoad});
+    while(kCycles--) {
+        arm.step(dt);
+    }
+    Joints curr;
+    arm.read(curr);
+    CHECK(curr.q1 == joints[0].theta);
+    CHECK(curr.q2 == joints[1].theta);
+}
+
+static void test_simarm_brake() {
+    std::array<Joint, 2> joints = {Joint{kJ, kB, kLoad}, Joint{kJ, kB, kLoad}};
+    std::array<double, 2> torque = {0, 0};
+    SimArmIO arm(joints, torque, false);
+    std::size_t kCycles = 1000;
+    arm.set_brakes(true);
+    arm.write(std::array<double, 2> {5.0, 5.0});
+    while(kCycles--) {
+        arm.step(dt);
+    }
+    Joints curr;
+    arm.read(curr);
+    CHECK(curr.q1 == joints[0].theta);
+    CHECK(curr.q2 == joints[1].theta);
+}
+
+static void test_simarm_brake_release() {
+    std::array<Joint, 2> joints = {Joint{kJ, kB, kLoad}, Joint{kJ, kB, kLoad}};
+    std::array<double, 2> torque = {0, 0};
+    SimArmIO arm(joints, torque, false);
+    arm.write(std::array<double, 2> {2.0, 2.0});
+    arm.step(0.1);
+
+    arm.set_brakes(true);
+    arm.step(0.1);
+
+    Joints brake;
+    arm.read(brake);
+
+    arm.set_brakes(false);
+    arm.write(std::array<double, 2> {1.0, 1.0});
+    arm.step(0.1);
+
+    Joints curr;
+    arm.read(curr);
+
+    CHECK(curr.q1 == brake.q1);
+    CHECK(curr.q2 == brake.q2);
+}
+
+static void test_simarm_equal() {
+    std::array<Joint, 2> joints = {Joint{kJ, kB, kLoad}, Joint{kJ, kB, kLoad}};
+    std::array<double, 2> torque = {0, 0};
+    SimArmIO arm1(joints, torque, false);
+    SimArmIO arm2(joints, torque, false);
+
+    arm1.write(std::array<double, 2> {2.0, 2.0});
+    arm2.write(std::array<double, 2> {2.0, 2.0});
+
+    arm1.step(0.01);
+    
+    for (int i = 0; i < 10; i++) arm2.step(0.001);
+
+    Joints a1, a2;
+    arm1.read(a1);
+    arm2.read(a2);
+
+    CHECK_NEAR(a1.q1, a2.q1, 5e-4);
+    CHECK_NEAR(a1.q2, a2.q2, 5e-4);
+}
+
+static void test_simarm_joints_independent() {
+    Joint j1{kJ, kB, kLoad}, j2{kJ, kB, kLoad};
+    j1.theta = 0.3;
+    j2.theta = -0.5;
+    SimArmIO arm({j1, j2}, {0.0, 0.0}, false);
+    arm.write({2.0, 0.5});          // joint 1 above its load, joint 2 below
+    arm.step(0.1);
+
+    Joints q{};
+    CHECK(arm.read(q));
+    CHECK(q.q1 > 0.3);              // pushed up
+    CHECK(q.q2 < -0.5);             // load wins, falls
+}
+
 int main() {
     RUN(test_near_rejects_nan);
 
@@ -584,6 +678,12 @@ int main() {
     RUN(test_periodic_loop_stall);
     RUN(test_periodic_loop_stop);
     RUN(test_periodic_loop_bad_config);
+
+    RUN(test_simarm_under_load);
+    RUN(test_simarm_brake);
+    RUN(test_simarm_brake_release);
+    RUN(test_simarm_equal);
+    RUN(test_simarm_joints_independent);
 
     const int failed = check::failures;
     std::printf("%d failed check(s)\n", failed);
