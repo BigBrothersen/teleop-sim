@@ -1,7 +1,6 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
-#include <algorithm>
 
 struct PidConfig {
     double kp, ki, kd;
@@ -13,7 +12,7 @@ struct PidConfig {
 class Pid {
     private:
         PidConfig config_;
-        double skipped_dt_ = 0.0;     // s of bad readings since the last good one
+        double skipped_dt_ = 0.0;
         double integral_ = 0.0;
         double prev_measured_ = 0.0;
         double d_filt = 0.0;

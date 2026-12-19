@@ -3,6 +3,7 @@
 #include "arm_kinematics.hpp"
 #include "joint_plant.hpp"
 #include "pid.hpp"
+#include "filters.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -271,6 +272,94 @@ static void test_pid_reset() {
     CHECK_NEAR(pid.update(0.5, 0.5, dt), 0.0, kTol);
 }
 
+static void test_pid_feedforward() {
+    PidConfig c(base);
+    c.ff = 1.0;
+    Pid pid(c);
+    CHECK_NEAR(pid.update(0, 0, dt), 1.0, kTol);
+}
+
+static void test_pid_stall_time() {
+    Pid pid(base);
+    pid.update(0.1, 0, dt);
+    pid.update(0.1, kNan, 0.010);
+    CHECK_NEAR(pid.update(0.1, 0, dt), 2.24, kTol);
+}
+
+const int window_size = 100;
+const double alpha = 1 - std::exp(-2 * M_PI * 5 * 0.001);
+
+static void test_filter_moving_average() {
+    MovingAverage<window_size> moving_avg;
+    for (int i = 0; i < 1000; i++) {
+        CHECK(moving_avg.update(2.5) == 2.5);
+    }
+}
+
+static void test_filter_cancel_tremor() {
+    MovingAverage<100> ma;
+    double peak = 0.0;
+    for (int k = 0; k < 1000; k++) {
+        const double y = ma.update(std::sin(2 * M_PI * 10 * k * 0.001));
+        if (k >= 99) peak = std::max(peak, std::abs(y));   // skip the fill phase
+    }
+    CHECK(peak < 1e-9);
+}
+
+static void test_filter_cancel_tremor2() {
+    MovingAverage<100> ma;
+    double peak = 0.0;
+    for (int k = 0; k < 1000; k++) {
+        const double y = ma.update(std::sin(2 * M_PI * 8 * k * 0.001));
+        if (k >= 500) peak = std::max(peak, std::abs(y));   // skip the fill phase
+    }
+    CHECK_NEAR(peak, 0.234, 0.005);
+    
+    peak = 0.0;
+    for (int k = 0; k < 1000; k++) {
+        const double y = ma.update(std::sin(2 * M_PI * 12 * k * 0.001));
+        if (k >= 500) peak = std::max(peak, std::abs(y));   // skip the fill phase
+    }
+    CHECK_NEAR(peak, 0.156, 0.005);
+}
+
+static void test_ramp() {
+    MovingAverage<100> ma;
+    for (int k = 0; k < 1000; k++) {
+        const double y = ma.update(k);
+        if (k >= 99) CHECK(y == k - 49.5);
+    }
+}
+
+static void test_filter_reset() {
+    MovingAverage<100> used, fresh;
+    for (int k = 0; k < 150; k++) used.update(k);
+    used.reset();
+    for (int k = 0; k < 150; k++)
+        CHECK_NEAR(used.update(k), fresh.update(k), kTol);
+
+    LowPassFilter ema(alpha);
+    CHECK_NEAR(ema.update(5), 5, kTol);
+    ema.reset();
+    CHECK_NEAR(ema.update(2.5), 2.5, kTol);
+}
+
+static void test_filter_ema_10hz() {
+    LowPassFilter ema(alpha);
+    double peak = 0.0;
+    for (int k = 0; k < 2000; k++) {
+        const double x = std::sin(2 * M_PI * 10 * k * 0.001);
+        const double y = ema.update(x);
+        if (k >= 1500) peak = std::max(peak, std::abs(y));
+    }
+    CHECK_NEAR(peak, 0.447, 0.005);
+}
+
+static void test_filter_first_sample() {
+    LowPassFilter ema(0.0309);
+    CHECK_NEAR(ema.update(2.5), 2.5, kTol);
+}
+
 int main() {
     RUN(test_near_rejects_nan);
 
@@ -289,6 +378,16 @@ int main() {
     RUN(test_pid_nan_gap_derivative);
     RUN(test_pid_d_filter);
     RUN(test_pid_reset);
+    RUN(test_pid_feedforward);
+    RUN(test_pid_stall_time);
+
+    RUN(test_filter_moving_average);
+    RUN(test_filter_cancel_tremor);
+    RUN(test_filter_cancel_tremor2);
+    RUN(test_ramp);
+    RUN(test_filter_reset);
+    RUN(test_filter_ema_10hz);
+    RUN(test_filter_first_sample);
 
     const int failed = check::failures;
     std::printf("%d failed check(s)\n", failed);
