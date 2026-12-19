@@ -4,12 +4,20 @@
 #include "joint_plant.hpp"
 #include "pid.hpp"
 #include "filters.hpp"
+#include "spsc_queue.hpp"
+#include "periodic_loop.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <random>
+#include <stdexcept>
+#include <thread>
+#include <vector>
 
 constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
 constexpr double kInf = std::numeric_limits<double>::infinity();
@@ -314,7 +322,7 @@ static void test_filter_cancel_tremor2() {
         if (k >= 500) peak = std::max(peak, std::abs(y));   // skip the fill phase
     }
     CHECK_NEAR(peak, 0.234, 0.005);
-    
+
     peak = 0.0;
     for (int k = 0; k < 1000; k++) {
         const double y = ma.update(std::sin(2 * M_PI * 12 * k * 0.001));
@@ -360,6 +368,183 @@ static void test_filter_first_sample() {
     CHECK_NEAR(ema.update(2.5), 2.5, kTol);
 }
 
+static void test_spsc_pop_from_empty() {
+    SpscQueue<int, 8> q;
+    int a = 0;
+    CHECK(q.try_pop(a) == false);
+}
+
+static void test_spsc_full() {
+    SpscQueue<int, 8> q;
+    for (int i = 0; i < 8; i++) {
+        q.try_push(1);
+    }
+    CHECK(q.try_push(1) == false);
+}
+
+static void test_spsc_fifo() {
+    SpscQueue<int, 8> q;
+    for (int i = 0; i < 8; i++) {
+        q.try_push(i);
+    }
+    for (int i = 0; i < 8; i++) {
+        int res = 0;
+        CHECK(q.try_pop(res) == true);
+        CHECK(res == i);
+    }
+}
+
+static void test_spsc_wraparound() {
+    SpscQueue<int, 8> q;
+    for (int i = 0; i < 1000; i++) {
+        q.try_push(i);
+        int res = 0;
+        CHECK(q.try_pop(res) == true);
+        CHECK(res == i);
+    }
+}
+
+static void test_spsc_threads() {
+    constexpr int kCount = 1'000'000;
+    SpscQueue<int, 64> q;
+    std::atomic<bool> done{false};
+
+    std::thread producer([&q, &done]() {
+        for (int i = 0; i < kCount; ++i) {
+            q.try_push(i);  // drops if full
+        }
+        done.store(true, std::memory_order_release);
+    });
+
+    std::thread reader([&q, &done]() {
+        int old_val = -1;
+        bool has_prev = false;
+        std::size_t popped = 0;
+
+        auto consume_remaining = [&]() {
+            int a = 0;
+            while (q.try_pop(a)) {
+                if (has_prev) {
+                    CHECK(a > old_val);
+                }
+                old_val = a;
+                has_prev = true;
+                ++popped;
+            }
+        };
+
+        while (!done.load(std::memory_order_acquire)) {
+            consume_remaining();
+        }
+        consume_remaining();
+
+        const std::size_t received = q.get_received();
+        const std::size_t dropped = q.get_dropped();
+
+        CHECK(popped == received);
+        CHECK(received + dropped == kCount);
+    });
+
+    producer.join();
+    reader.join();
+}
+
+static void test_periodic_loop_normal_run() {
+    constexpr std::size_t kCycles = 100;
+    std::vector<CycleInfo> log;
+    log.reserve(kCycles);
+
+    PeriodicLoop control(std::chrono::microseconds(1000), kCycles,
+        [&](const CycleInfo& c) {
+            log.push_back(c);
+        }
+    );
+
+    control.run();
+
+    // Check first cycle record
+    CHECK(log[0].tick == 0 && log[0].elapsed_ticks == 1 && log[0].prev_step_us == 0);
+    std::uint64_t prev_tick = log[0].tick;
+    for (std::size_t i = 1; i < log.size(); i++) {
+        CHECK(log[i].elapsed_ticks + prev_tick == log[i].tick);
+        prev_tick = log[i].tick;
+    }
+    CHECK(log.size() == kCycles);
+}
+
+static void test_periodic_loop_stall() {
+    constexpr std::size_t kCycles = 100;
+    std::vector<CycleInfo> log;
+    log.reserve(kCycles);
+    int count = 0;
+    PeriodicLoop control(std::chrono::microseconds(1000), kCycles,
+        [&](const CycleInfo& c) {
+            if (count == 50) std::this_thread::sleep_for(std::chrono::milliseconds(9));
+            log.push_back(c);
+            count++;
+        }
+    );
+
+    control.run();
+
+    // Check first cycle record
+    CHECK(log[0].tick == 0 && log[0].elapsed_ticks == 1 && log[0].prev_step_us == 0);
+    std::uint64_t prev_tick = log[0].tick;
+    for (std::size_t i = 1; i < log.size(); i++) {
+        CHECK(log[i].elapsed_ticks + prev_tick == log[i].tick);
+        prev_tick = log[i].tick;
+    }
+    CHECK(log.size() == kCycles);
+    if (log.size() != kCycles) return;   // log[51] must exist
+    CHECK(log[51].elapsed_ticks >= 10);
+    CHECK(log[51].prev_step_us >= 9000);
+}
+
+static void test_periodic_loop_stop() {
+    constexpr std::size_t kCycles = 100000;
+    PeriodicLoop control(std::chrono::microseconds(1000), kCycles,
+        [](const CycleInfo&) {});
+
+    std::thread control_thread([&] {
+        control.run();
+    });
+
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        control.stop();
+    });
+
+    control_thread.join();
+    stopper.join();
+    CHECK(control.get_executed() > 0 && control.get_executed() < kCycles);
+}
+
+static void test_periodic_loop_bad_config() {
+    try {
+        PeriodicLoop control(std::chrono::microseconds(0), 100,
+            [](const CycleInfo&) {});
+        CHECK(false);
+    }
+    catch (const std::invalid_argument&) {
+        CHECK(true);
+    }
+    catch (...) {
+        CHECK(false);
+    }
+
+    try {
+        PeriodicLoop control(std::chrono::microseconds(1000), 0,
+            [](const CycleInfo&) {});
+        CHECK(false);
+    }
+    catch (const std::invalid_argument&) {
+        CHECK(true);
+    }
+    catch (...) {
+        CHECK(false);
+    }
+}
+
 int main() {
     RUN(test_near_rejects_nan);
 
@@ -388,6 +573,17 @@ int main() {
     RUN(test_filter_reset);
     RUN(test_filter_ema_10hz);
     RUN(test_filter_first_sample);
+
+    RUN(test_spsc_pop_from_empty);
+    RUN(test_spsc_full);
+    RUN(test_spsc_fifo);
+    RUN(test_spsc_wraparound);
+    RUN(test_spsc_threads);
+
+    RUN(test_periodic_loop_normal_run);
+    RUN(test_periodic_loop_stall);
+    RUN(test_periodic_loop_stop);
+    RUN(test_periodic_loop_bad_config);
 
     const int failed = check::failures;
     std::printf("%d failed check(s)\n", failed);
