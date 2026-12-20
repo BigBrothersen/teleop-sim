@@ -8,19 +8,14 @@
 #include "filters.hpp"
 #include "interfaces.hpp"
 #include "hand_source.hpp"
+#include "safety.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
 
-// The values are logged, and tools/plot_run.py depends on them.
-enum class State : std::uint8_t {
-    Ready,
-    Following,
-    Holding,
-    Safehold,
-};
+
 
 struct PipelineConfig {
     double L1 = 0.30, L2 = 0.25;                 // m
@@ -41,7 +36,10 @@ class Pipeline {
         TeleopMapper mapper_;
         Pid pid1_, pid2_;
         Joints cmd_;
-        State state_ = State::Ready;
+        Joints measured_{kNan, kNan};           // latest reading, NaN if it was bad
+        // State state_ = State::Ready;
+        SafetyMonitor monitor_;
+        Workspace ws_;
         bool pedal_ = false;                    // kept between cycles: no fresh data is not a release
 
         static double move_command(double cmd, double goal, double dt) {
@@ -52,7 +50,7 @@ class Pipeline {
     public:
         Pipeline(ArmIO &io, HandSource &hand, Joints start, const PipelineConfig &cfg = {})
             : io_(io), hand_(hand), arm_(cfg.L1, cfg.L2), mapper_(cfg.scale),
-              pid1_(cfg.pid), pid2_(cfg.pid), cmd_(start) {}
+              pid1_(cfg.pid), pid2_(cfg.pid), cmd_(start), ws_(cfg.L1, cfg.L2, radians(JOINT_LIMIT_DEG)) {}
 
         LogRecord step(const CycleInfo &info) {
             // 1. Advance the simulation and read the sensors
@@ -61,48 +59,66 @@ class Pipeline {
             hand_.step(dt);
 
             Joints q{kNan, kNan};
-            const bool read_ok = io_.read(q);
+            bool read_ok = io_.read(q) && std::isfinite(q.q1) && std::isfinite(q.q2);
             if (!read_ok) q = {kNan, kNan};     // never use or log a value the sensor called invalid
+            measured_ = q;
 
             Point hand{kNan, kNan};             // the mapper ignores NaN if there is no hand data
-            if (!hand_.latest(hand, pedal_)) hand = {kNan, kNan};
+            if (!hand_.latest(hand, pedal_)) {
+                hand = {kNan, kNan};
+            }
 
-            const Point tip = arm_.fk(q);
+            const Point tip = arm_.fk(q);   // get current tip position given read q (joints)
             MapperOutput m{{kNan, kNan}, {kNan, kNan}};     // logged as NaN while there is no target
 
+            monitor_.check_cycle(read_ok, info.elapsed_ticks, q);
+            io_.set_brakes(monitor_.brakes_needed());
+
             // 2. Pedal and state
-            if (state_ != State::Safehold) {
-                if (!pedal_) {
-                    state_ = State::Ready;
-                } else if (state_ == State::Ready && mapper_.engage(hand, tip)) {
-                    state_ = State::Following;
+            if (monitor_.state() != State::Safehold) {
+                if (!pedal_) {  // if pedal is not held by hand
+                    monitor_.pedal_released();
+                } else if (monitor_.state() == State::Ready && mapper_.engage(hand, tip)) {   // if the anchor is set and engaged
+                    monitor_.engaged();
                 }
             }
 
             // Ready and Safehold skip this block, so the PID keeps holding the last command
-            if (state_ == State::Following || state_ == State::Holding) {
+            if (monitor_.state() == State::Following || monitor_.state() == State::Holding) {
                 // 3-4. Scale and filter
-                m = mapper_.update(hand);
+                m = mapper_.update(hand);   // read hand movement and output the supposed target point
 
                 // 5. Workspace check: milestone 3
-
+                
                 // 6. Inverse kinematics
-                const std::optional<Joints> goal = arm_.ik(m.target, q);
-                state_ = goal ? State::Following : State::Holding;
+                const std::optional<Joints> goal = arm_.ik(m.target, q);    // given target point, get the necessary target joint
+                // state_ = goal ? State::Following : State::Holding; // If goal is valid remain following, else go to holding
+                bool ok = goal && ws_.point_allowed(m.target);  // if ik and point is allowed
+                monitor_.target_result(ok);
 
                 // 7. Limit the speed and the range of the command
-                if (goal) {
+                if (ok) {
                     cmd_.q1 = move_command(cmd_.q1, goal->q1, dt);
                     cmd_.q2 = move_command(cmd_.q2, goal->q2, dt);
                 }
             }
 
             // 8-9. PID in every state, then send the torque
-            const std::array<double, 2> torque = {pid1_.update(cmd_.q1, q.q1, dt), pid2_.update(cmd_.q2, q.q2, dt)};
+            const std::array<double, 2> torque = {pid1_.update(cmd_.q1, q.q1, dt), pid2_.update(cmd_.q2, q.q2, dt)}; // update the torque
             io_.write(torque);
 
             // 10. Log
             return make_log(info, hand, m, tip, q, torque);
+        }
+
+        // Manual reset, the only way out of Safehold. Returns false if the monitor refuses it.
+        // The arm then holds where it is now, so nothing jumps when the brakes release.
+        bool reset() {
+            if (!monitor_.reset(pedal_)) return false;
+            cmd_ = measured_;
+            pid1_.reset(cmd_.q1);
+            pid2_.reset(cmd_.q2);
+            return true;
         }
 
     private:
@@ -126,7 +142,8 @@ class Pipeline {
             log.tau2 = torque[1];
             log.lateness_us = info.lateness_us;
             log.prev_step_us = info.prev_step_us;
-            log.state = static_cast<std::uint8_t>(state_);
+            log.state = static_cast<std::uint8_t>(monitor_.state());
+            log.fault_flags = monitor_.flags();
             return log;
         }
 };
