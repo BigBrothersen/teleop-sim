@@ -1,5 +1,10 @@
+#include "arm_kinematics.hpp"
 #include "csv_writer.hpp"
+#include "hand_source.hpp"
+#include "joint_plant.hpp"
+#include "pipeline.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <optional>
@@ -16,11 +21,34 @@ static std::optional<Scenario> parse_scenario(std::string_view name) {
     return std::nullopt;
 }
 
-// Milestone 2: build the arm, the hand and the pipeline here, run 10,000 ticks of simulated time
-// and call csv.write(record) after every cycle. Return true when the run has finished.
-static bool run_scenario(Scenario /*scenario*/, CsvWriter& /*csv*/) {
-    std::fprintf(stderr, "run_scenario() is not implemented yet\n");
-    return false;
+// Runs 10 s of simulated time, one CSV row per 1 ms cycle. Returns true when the run has finished.
+static bool run_scenario(Scenario scenario, CsvWriter& csv) {
+    if (scenario != Scenario::Nominal) {
+        std::fprintf(stderr, "only the nominal scenario is implemented so far\n");
+        return false;
+    }
+
+    // The arm starts at rest on the circle, with the torque that balances its load.
+    const PipelineConfig cfg;
+    const std::optional<Joints> start = TwoLinkArm(cfg.L1, cfg.L2).ik({0.37, 0.20}, {0.0, 1.0});
+    if (!start) {
+        std::fprintf(stderr, "the start position is out of reach\n");
+        return false;
+    }
+    Joint joint1{0.01, 0.05, 1.0}, joint2{0.01, 0.05, 1.0};     // inertia, friction, load
+    joint1.theta = start->q1;
+    joint2.theta = start->q2;
+    SimArmIO arm({joint1, joint2}, {1.0, 1.0}, false);
+
+    SurgeonHand hand{HandConfig{}};
+    hand.set_engaged(true);
+    Pipeline pipeline(arm, hand, *start, cfg);
+
+    for (std::uint64_t tick = 0; tick < 10000; tick++) {
+        // One tick per cycle; the timing columns stay 0 because simulated time is never late.
+        csv.write(pipeline.step({tick, 1, 0.0, 0.0}));
+    }
+    return true;
 }
 
 int main(int argc, char** argv) {

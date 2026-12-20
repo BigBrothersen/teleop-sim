@@ -9,6 +9,7 @@
 #include "hand_source.hpp"
 #include "csv_writer.hpp"
 #include "teleop_mapper.hpp"
+#include "pipeline.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -850,6 +851,276 @@ static void test_mapper_tremor() {
 }
 
 
+// ---- Pipeline ----
+
+// Fakes: the test sets what the sensor and the hand report, and sees what the pipeline did.
+struct FakeArm : ArmIO {
+    Joints q{};
+    bool valid = true;
+    std::array<double, 2> torque{};
+    double time = 0.0;
+    bool read(Joints& measured) override { measured = q; return valid; }
+    void write(const std::array<double, 2>& torque_nm) override { torque = torque_nm; }
+    void set_brakes(bool) override {}
+    void step(double seconds) override { time += seconds; }
+};
+
+struct FakeHand : HandSource {
+    Point pos{};
+    bool pedal = true, fresh = true;
+    double time = 0.0;
+    bool latest(Point& hand, bool& engaged) override {
+        if (!fresh) return false;
+        hand = pos;
+        engaged = pedal;
+        return true;
+    }
+    void step(double seconds) override { time += seconds; }
+};
+
+static Joints start_pose() { return *TwoLinkArm(0.30, 0.25).ik({0.37, 0.20}, {0.0, 1.0}); }
+
+static SimArmIO sim_arm(double load) {
+    const Joints q = start_pose();
+    Joint j1{0.01, 0.05, load}, j2{0.01, 0.05, load};
+    j1.theta = q.q1;
+    j2.theta = q.q2;
+    return SimArmIO({j1, j2}, {1.0, 1.0}, false);
+}
+
+static CycleInfo cycle(std::uint64_t tick, std::uint64_t elapsed = 1) { return {tick, elapsed, 0.0, 0.0}; }
+
+static bool in_state(const LogRecord& r, State s) { return r.state == static_cast<std::uint8_t>(s); }
+
+static double biggest_move(const LogRecord& a, const LogRecord& b) {
+    return std::max(std::abs(a.q1_cmd - b.q1_cmd), std::abs(a.q2_cmd - b.q2_cmd));
+}
+
+// The whole 10 s nominal run. Error limits are the ones in the brief: 2 mm and 0.3 mm.
+static void test_pipeline_nominal() {
+    SimArmIO arm = sim_arm(1.0);
+    SurgeonHand hand{HandConfig{}};
+    hand.set_engaged(true);
+    Pipeline pipe(arm, hand, start_pose());
+
+    double sum_path = 0.0, sum_target = 0.0, peak_torque = 0.0;
+    int n = 0, not_following = 0;
+    for (std::uint64_t k = 0; k < 10000; k++) {
+        const LogRecord r = pipe.step(cycle(k));
+        if (!in_state(r, State::Following)) not_following++;
+        peak_torque = std::max({peak_torque, std::abs(r.tau1), std::abs(r.tau2)});
+        if (k < 1000) continue;                 // let the filter and the PID settle
+        const Point path = Point{0.35, 0.20} + hand.intended() / 3.0;
+        sum_path += std::pow(r.tip_x - path.x, 2) + std::pow(r.tip_y - path.y, 2);
+        sum_target += std::pow(r.tip_x - r.target_x, 2) + std::pow(r.tip_y - r.target_y, 2);
+        n++;
+    }
+    CHECK(not_following == 0);
+    CHECK(peak_torque <= 3.0);
+    CHECK(std::sqrt(sum_path / n) < 0.002);
+    CHECK(std::sqrt(sum_target / n) < 0.0003);
+}
+
+// With no error the torque is the feedforward alone; a small step then shows P, I and filtered D.
+static void test_pipeline_pid_settings() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    hand.pedal = false;
+    Pipeline pipe(arm, hand, arm.q);
+    pipe.step(cycle(0));
+    CHECK_NEAR(arm.torque[0], 1.0, kTol);
+    CHECK_NEAR(arm.torque[1], 1.0, kTol);
+
+    arm.q.q1 += 0.001;
+    pipe.step(cycle(1));
+    // ff 1.0, P 20 * 0.001, I 200 * 0.001 * 0.001, D 0.6 * 0.1 * (0.001 rad / 0.001 s)
+    CHECK_NEAR(arm.torque[0], 1.0 - 0.02 - 0.0002 - 0.06, kTol);
+    CHECK_NEAR(arm.torque[1], 1.0, kTol);
+}
+
+// The load is 10% more than the feedforward expects, so only a fixed command keeps the arm in place.
+static void test_pipeline_ready_holds() {
+    SimArmIO arm = sim_arm(1.1);
+    FakeHand hand;
+    hand.pedal = false;
+    const Joints start = start_pose();
+    Pipeline pipe(arm, hand, start);
+    LogRecord r{};
+    for (std::uint64_t k = 0; k < 5000; k++) r = pipe.step(cycle(k));
+    CHECK(in_state(r, State::Ready));
+    CHECK_NEAR(r.q1_cmd, start.q1, kTol);
+    CHECK_NEAR(r.q2_cmd, start.q2, kTol);
+    CHECK_NEAR(r.q1, start.q1, 1e-6);
+    CHECK_NEAR(r.q2, start.q2, 1e-6);
+}
+
+// Release the pedal at 4 s and press it again at 5 s, while the hand keeps moving.
+static void test_pipeline_clutch() {
+    SimArmIO arm = sim_arm(1.0);
+    SurgeonHand hand{HandConfig{}};
+    Pipeline pipe(arm, hand, start_pose());
+    LogRecord prev{};
+    double jump = 0.0;
+    int wrong_state = 0;
+    for (std::uint64_t k = 0; k < 6000; k++) {
+        const bool pedal = k < 4000 || k >= 5000;
+        hand.set_engaged(pedal);
+        const LogRecord r = pipe.step(cycle(k));
+        if (!in_state(r, pedal ? State::Following : State::Ready)) wrong_state++;
+        if (k > 0) jump = std::max(jump, biggest_move(r, prev));
+        if (k == 5000) {                        // pressed again: the target starts at the tip
+            CHECK_NEAR(r.target_x, r.tip_x, kTol);
+            CHECK_NEAR(r.target_y, r.tip_y, kTol);
+        }
+        prev = r;
+    }
+    CHECK(wrong_state == 0);
+    CHECK(jump < 0.001);                        // rad per cycle; the speed limit alone allows 0.003
+}
+
+// The hand moves 0.9 m, so the target leaves the arm's reach, and then comes back.
+static void test_pipeline_unreachable() {
+    SimArmIO arm = sim_arm(1.0);
+    FakeHand hand;
+    const Joints start = start_pose();
+    Pipeline pipe(arm, hand, start);
+    LogRecord prev = pipe.step(cycle(0));
+    LogRecord r = prev;
+    int holding = 0, moved_while_holding = 0;
+    double jump = 0.0;
+    for (std::uint64_t k = 1; k < 4000; k++) {
+        hand.pos.x = (k >= 1000 && k < 2000) ? 0.9 : 0.0;
+        r = pipe.step(cycle(k));
+        const double move = biggest_move(r, prev);
+        jump = std::max(jump, move);
+        if (in_state(r, State::Holding)) {
+            holding++;
+            if (move != 0.0) moved_while_holding++;
+        }
+        if (k == 1999) CHECK(in_state(r, State::Holding));
+        prev = r;
+    }
+    CHECK(holding > 900);
+    CHECK(moved_while_holding == 0);
+    CHECK(jump <= 0.003 + kTol);                // 3 rad/s for 1 ms
+    CHECK(in_state(r, State::Following));
+    CHECK_NEAR(r.q1, start.q1, 1e-4);
+    CHECK_NEAR(r.q2, start.q2, 1e-4);
+}
+
+// After a stall, the arm, the hand and the speed limit must all use the real elapsed time.
+static void test_pipeline_elapsed_time() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    const Joints start{arm.q.q1 + 0.5, arm.q.q2 - 0.5};     // far away, so the speed limit is active
+    Pipeline pipe(arm, hand, start);
+    LogRecord r = pipe.step(cycle(0));
+    CHECK_NEAR(r.q1_cmd, start.q1 - 0.003, kTol);
+    CHECK_NEAR(r.q2_cmd, start.q2 + 0.003, kTol);
+    r = pipe.step(cycle(2, 2));
+    CHECK_NEAR(r.q1_cmd, start.q1 - 0.009, kTol);
+    CHECK_NEAR(r.q2_cmd, start.q2 + 0.009, kTol);
+    CHECK_NEAR(arm.time, 0.003, kTol);
+    CHECK_NEAR(hand.time, 0.003, kTol);
+}
+
+// The target at 0.12 m needs joint 2 at about 155 degrees, past its 150 degree limit.
+static void test_pipeline_joint_limit() {
+    FakeArm arm;
+    arm.q = {0.0, radians(149.0)};
+    FakeHand hand;
+    Pipeline pipe(arm, hand, arm.q);
+    LogRecord r = pipe.step(cycle(0));
+    const double shrink = 0.12 / std::hypot(r.tip_x, r.tip_y) - 1.0;
+    hand.pos = {3.0 * shrink * r.tip_x, 3.0 * shrink * r.tip_y};
+    double peak = 0.0;
+    for (std::uint64_t k = 1; k < 500; k++) {
+        r = pipe.step(cycle(k));
+        peak = std::max(peak, std::abs(r.q2_cmd));
+    }
+    CHECK_NEAR(std::hypot(r.raw_x, r.raw_y), 0.12, kTol);
+    CHECK(peak <= radians(150.0) + kTol);
+}
+
+// The brief: 1-3 bad readings freeze the command (Holding), then following resumes.
+static void test_pipeline_bad_reading() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    Pipeline pipe(arm, hand, arm.q);
+    LogRecord before{}, r{};
+    for (std::uint64_t k = 0; k < 10; k++) before = pipe.step(cycle(k));
+
+    arm.valid = false;
+    for (std::uint64_t k = 10; k < 12; k++) {
+        r = pipe.step(cycle(k));
+        CHECK(in_state(r, State::Holding));
+        CHECK(biggest_move(r, before) == 0.0);
+        CHECK_NEAR(arm.torque[0], before.tau1, kTol);       // zero torque would drop the arm
+        CHECK_NEAR(arm.torque[1], before.tau2, kTol);
+    }
+    arm.valid = true;
+    r = pipe.step(cycle(12));
+    CHECK(in_state(r, State::Following));
+}
+
+// Pedal pressed while the sensor is bad: stay in Ready, then engage by itself on the first good reading.
+static void test_pipeline_engage_refused() {
+    FakeArm arm;
+    arm.q = start_pose();
+    arm.valid = false;
+    FakeHand hand;
+    hand.pos = {0.06, 0.03};
+    Pipeline pipe(arm, hand, arm.q);
+    LogRecord r = pipe.step(cycle(0));
+    CHECK(in_state(r, State::Ready));
+    arm.valid = true;
+    r = pipe.step(cycle(1));
+    CHECK(in_state(r, State::Following));
+    CHECK_NEAR(r.target_x, r.tip_x, kTol);
+    CHECK_NEAR(r.target_y, r.tip_y, kTol);
+}
+
+// latest() returning false means "no fresh data", not "pedal released".
+static void test_pipeline_no_fresh_hand() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    Pipeline pipe(arm, hand, arm.q);
+    LogRecord before{};
+    for (std::uint64_t k = 0; k < 200; k++) {
+        if (k == 1) hand.pos = {0.03, 0.0};
+        before = pipe.step(cycle(k));
+    }
+    hand.fresh = false;
+    const LogRecord r = pipe.step(cycle(200));
+    CHECK(in_state(r, State::Following));
+    CHECK_NEAR(r.target_x, before.target_x, map_tol);
+    CHECK_NEAR(r.target_y, before.target_y, map_tol);
+}
+
+static void test_pipeline_log() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    hand.pos = {0.06, 0.03};
+    Pipeline pipe(arm, hand, arm.q);
+    const LogRecord r = pipe.step({7, 1, 12.5, 34.5});
+    CHECK(r.tick == 7);
+    CHECK(r.lateness_us == 12.5);
+    CHECK(r.prev_step_us == 34.5);
+    CHECK(r.hand_x == 0.06);
+    CHECK(r.hand_y == 0.03);
+    CHECK_NEAR(r.tip_x, 0.37, kTol);
+    CHECK_NEAR(r.tip_y, 0.20, kTol);
+    CHECK(r.q1 == arm.q.q1);
+    CHECK(r.q2 == arm.q.q2);
+    CHECK(r.tau1 == arm.torque[0]);
+    CHECK(r.tau2 == arm.torque[1]);
+}
+
 // Every column must sit under its own name, or the plots would silently show the wrong signal.
 static void test_csv_writer() {
     const auto dir = std::filesystem::temp_directory_path() / "teleop_sim_csv_test";
@@ -948,7 +1219,19 @@ int main() {
     RUN(test_mapper_bad_engage);
     RUN(test_mapper_tremor);
 
-    // RUN(test_csv_writer);
+    RUN(test_pipeline_nominal);
+    RUN(test_pipeline_pid_settings);
+    RUN(test_pipeline_ready_holds);
+    RUN(test_pipeline_clutch);
+    RUN(test_pipeline_unreachable);
+    RUN(test_pipeline_elapsed_time);
+    RUN(test_pipeline_joint_limit);
+    RUN(test_pipeline_bad_reading);
+    RUN(test_pipeline_engage_refused);
+    RUN(test_pipeline_no_fresh_hand);
+    RUN(test_pipeline_log);
+
+    RUN(test_csv_writer);
 
     const int failed = check::failures;
     std::printf("%d failed check(s)\n", failed);
