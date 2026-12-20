@@ -5,7 +5,39 @@
 #include <type_traits>
 
 struct Joints { double q1, q2; };          // rad
-struct Point  { double x, y; };            // m
+struct Point  { 
+    double x, y;
+    constexpr Point operator+(const Point &o) const {
+        return {x + o.x, y + o.y};
+    }
+    constexpr Point operator-(const Point &o) const {
+        return {x - o.x, y - o.y};
+    }
+    constexpr Point operator*(const double scale) const {
+        return {x * scale, y * scale};
+    }
+    constexpr Point operator/(const double scale) const {
+        return {x / scale, y / scale};
+    }
+    constexpr bool operator==(const Point &o) const {
+        return (x == o.x) && (y == o.y);
+    }
+    constexpr Point &operator+=(const Point &o) {
+        x += o.x;
+        y += o.y;
+        return *this;
+    }
+    Point &operator*=(const double scale) {
+        x *= scale;
+        y *= scale;
+        return *this;
+    }
+    Point &operator/=(const double scale) {
+        x /= scale;
+        y /= scale;
+        return *this;
+    }
+};
 
 class ArmIO {                              // simulated plant here; EtherCAT on a real robot
 public:

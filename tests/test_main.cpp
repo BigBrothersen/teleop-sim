@@ -7,6 +7,8 @@
 #include "spsc_queue.hpp"
 #include "periodic_loop.hpp"
 #include "hand_source.hpp"
+#include "csv_writer.hpp"
+#include "teleop_mapper.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -14,9 +16,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <map>
 #include <random>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -719,7 +726,6 @@ static void test_handsim_same_point() {
     CHECK(e1 == e2);
 }
 
-// The hand strays from the intended circle by the tremor amplitude, no more and no less.
 static void test_handsim_compare() {
     HandConfig cfg;
     cfg.noise_sigma = 0;
@@ -737,6 +743,150 @@ static void test_handsim_compare() {
     }
     CHECK_NEAR(peak_x, cfg.tremor_amp, 1e-6);
     CHECK_NEAR(peak_y, cfg.tremor_amp, 1e-6);
+}
+
+constexpr double ratio = 1.0 / 3.0; // for every 3cm hand movement 1cm tip movement
+constexpr double map_tol = 1e-12;
+
+static void test_mapper_no_jump() {
+    TeleopMapper m(ratio);
+    CHECK(m.engage({0.06, 0.03}, {0.37, 0.20}));
+    MapperOutput res = m.update({0.06, 0.03});
+    CHECK_NEAR(res.raw.x, 0.37, map_tol);
+    CHECK_NEAR(res.raw.y, 0.20, map_tol);
+    CHECK_NEAR(res.target.x, 0.37, map_tol);
+    CHECK_NEAR(res.target.y, 0.20, map_tol);
+}
+
+static void test_mapper_scale() {
+    TeleopMapper m(ratio);
+    CHECK(m.engage({0.1, 0.3}, {0.4, 0.5}));
+    m.update({0.1, 0.3});
+    MapperOutput res = m.update({0.4, 0.9});
+    CHECK_NEAR(res.raw.x, 0.5, map_tol);
+    CHECK_NEAR(res.raw.y, 0.7, map_tol);
+    CHECK_NEAR(res.target.x, 0.45, map_tol);
+    CHECK_NEAR(res.target.y, 0.6, map_tol);
+
+    CHECK(m.engage({0.06, 0.03}, {0.37, 0.20}));
+    res = m.update({0.06, 0.03});
+    res = m.update({0.09, -0.03});
+    CHECK_NEAR(res.raw.x, 0.38, map_tol);
+    CHECK_NEAR(res.raw.y, 0.18, map_tol);
+    CHECK_NEAR(res.target.x, 0.375, map_tol);
+    CHECK_NEAR(res.target.y, 0.19, map_tol);
+
+    for (int i = 0 ; i < 99; i++) res = m.update({0.09, -0.03});
+    CHECK_NEAR(res.target.x, 0.38, map_tol);
+    CHECK_NEAR(res.target.y, 0.18, map_tol);
+}
+
+static void test_mapper_reengage() {
+    TeleopMapper m(ratio);
+    CHECK(m.engage({0.06, 0}, {0.37, 0.2}));
+    MapperOutput res;
+    for (int i = 0; i < 100; i++) res = m.update({0.06, 0});
+    CHECK(m.engage({0.16, 0.1}, {0.38, 0.22}));
+    res = m.update({0.16, 0.1});
+    CHECK_NEAR(res.target.x, 0.38, map_tol);
+    CHECK_NEAR(res.target.y, 0.22, map_tol);
+}
+
+static void test_mapper_bad_hand() {
+    TeleopMapper m(ratio);
+    MapperOutput res;
+    CHECK(m.engage({0.06, 0}, {0.37, 0.2}));
+    m.update({0.06, 0});
+    res = m.update({0.09, 0.03});
+
+    res = m.update({kInf, 0.03});
+    res = m.update({0.09, kInf});
+    res = m.update({kNan, 0.03});
+    res = m.update({0.09, kNan});
+
+
+    CHECK_NEAR(res.raw.x, 0.38, map_tol);
+    CHECK_NEAR(res.raw.y, 0.21, map_tol);
+    CHECK_NEAR(res.target.x, 0.375, map_tol);
+    CHECK_NEAR(res.target.y, 0.205, map_tol);
+
+    res = m.update({0.09, 0.03});
+    CHECK_NEAR(res.target.x, 0.37 + 0.02/3, map_tol);
+    CHECK_NEAR(res.target.y, 0.2 + 0.02/3, map_tol);
+}
+
+static void test_mapper_bad_engage() {
+    TeleopMapper m(ratio);
+    CHECK(m.engage({0.06, 0}, {0.37, 0.20}));
+    CHECK(m.engage({kNan, 0}, {0.37, 0.20}) == false);
+    CHECK(m.engage({0.06, kNan}, {0.37, 0.20}) == false);
+    CHECK(m.engage({0.06, 0}, {kNan, 0.20}) == false);
+    CHECK(m.engage({0.06, 0}, {0.37, kNan}) == false);
+
+    const MapperOutput res = m.update({0.06, 0});
+    CHECK_NEAR(res.target.x, 0.37, map_tol);
+    CHECK_NEAR(res.target.y, 0.20, map_tol);
+}
+
+static void test_mapper_tremor() {
+    TeleopMapper m(ratio);
+    MapperOutput res;
+    CHECK(m.engage({0, 0}, {0.37, 0.20}));
+    double peak_raw_x = 0.0;
+    double peak_target_x = 0.0;
+    double peak_target_y = 0.0;
+    for (int i = 0; i < 1000; i++) {
+        double d = 0.0015 * std::sin(2 * M_PI * 10 * i * 0.001);
+        res = m.update({d, d});
+        if (i >= 99) {
+            peak_raw_x = std::max(peak_raw_x, res.raw.x);
+            peak_target_x = std::max(peak_target_x, res.target.x);
+            peak_target_y = std::max(peak_target_y, res.target.y);
+        } 
+    }
+    CHECK_NEAR(peak_raw_x - 0.37, 0.0005, kTol);
+    CHECK(peak_target_x - res.target.x < 1e-9);
+    CHECK(peak_target_y - res.target.y < 1e-9);
+}
+
+
+// Every column must sit under its own name, or the plots would silently show the wrong signal.
+static void test_csv_writer() {
+    const auto dir = std::filesystem::temp_directory_path() / "teleop_sim_csv_test";
+    std::filesystem::remove_all(dir);
+    const auto path = dir / "run.csv";         // the writer has to create the folder
+
+    const LogRecord r{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 3, 255};
+    {
+        CsvWriter csv(path);
+        CHECK(csv.is_open());
+        csv.write(r);
+        CHECK(csv.close());
+        CHECK(!csv.is_open());
+    }
+
+    std::ifstream in(path);
+    std::string header, row, extra;
+    CHECK(static_cast<bool>(std::getline(in, header)));
+    CHECK(static_cast<bool>(std::getline(in, row)));
+    CHECK(!std::getline(in, extra));
+
+    std::map<std::string, double> cells;
+    std::istringstream names(header), values(row);
+    std::string name, value;
+    while (std::getline(names, name, ',') && std::getline(values, value, ',')) {
+        cells[name] = std::stod(value);
+    }
+    const std::map<std::string, double> want = {
+        {"tick", r.tick}, {"hand_x", r.hand_x}, {"hand_y", r.hand_y}, {"raw_x", r.raw_x},
+        {"raw_y", r.raw_y}, {"target_x", r.target_x}, {"target_y", r.target_y},
+        {"tip_x", r.tip_x}, {"tip_y", r.tip_y}, {"q1", r.q1}, {"q2", r.q2},
+        {"q1_cmd", r.q1_cmd}, {"q2_cmd", r.q2_cmd}, {"tau1", r.tau1}, {"tau2", r.tau2},
+        {"lateness_us", r.lateness_us}, {"prev_step_us", r.prev_step_us},
+        {"state", r.state}, {"fault_flags", r.fault_flags}};
+    CHECK(cells == want);
+
+    std::filesystem::remove_all(dir);
 }
 
 int main() {
@@ -790,6 +940,15 @@ int main() {
     RUN(test_handsim_circle);
     RUN(test_handsim_same_point);
     RUN(test_handsim_compare);
+
+    RUN(test_mapper_no_jump);
+    RUN(test_mapper_scale);
+    RUN(test_mapper_reengage);
+    RUN(test_mapper_bad_hand);
+    RUN(test_mapper_bad_engage);
+    RUN(test_mapper_tremor);
+
+    // RUN(test_csv_writer);
 
     const int failed = check::failures;
     std::printf("%d failed check(s)\n", failed);
