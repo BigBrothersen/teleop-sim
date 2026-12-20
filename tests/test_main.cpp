@@ -6,6 +6,7 @@
 #include "filters.hpp"
 #include "spsc_queue.hpp"
 #include "periodic_loop.hpp"
+#include "hand_source.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -639,6 +640,105 @@ static void test_simarm_joints_independent() {
     CHECK(q.q2 < -0.5);             // load wins, falls
 }
 
+static void test_handsim_seed() {
+    HandConfig cfg;
+    SurgeonHand hand1(cfg);
+    SurgeonHand hand2(cfg);
+
+    const double sec = 4;
+    const int cycles = sec / dt;
+
+    for (int i = 0; i < cycles; i++) {
+        Point p1, p2;
+        bool e1, e2;
+        hand1.latest(p1, e1);
+        hand2.latest(p2, e2);
+
+        CHECK_NEAR(p1.x, p2.x, kTol);
+        CHECK_NEAR(p1.y, p2.y, kTol);
+        CHECK(e1 == e2);
+
+        hand1.step(dt);
+        hand2.step(dt);
+    }
+}
+
+static void test_handsim_latest() {
+    HandConfig cfg;
+    SurgeonHand hand(cfg);
+
+    for (int i = 0; i < 4; i++) {
+        Point p1, p2;
+        bool e1, e2;
+        hand.latest(p1, e1);
+        hand.latest(p2, e2);
+        CHECK(p1.x == p2.x);
+        CHECK(p1.y == p2.y);
+        CHECK(e1 == e2);
+        hand.step(1);
+    }
+}
+
+static void test_handsim_circle() {
+    HandConfig cfg;
+    cfg.tremor_amp = 0;
+    cfg.noise_sigma = 0;
+    SurgeonHand hand(cfg);
+
+    Point p{};
+    bool e = false;
+    for (int i = 1; i <= 4000; i++) {
+        hand.step(dt);
+        hand.latest(p, e);
+        CHECK_NEAR(std::hypot(p.x, p.y), cfg.radius, kTol);
+        if (i == 1000) {                       // a quarter lap after 1 s
+            CHECK_NEAR(p.x, 0.0, kTol);
+            CHECK_NEAR(p.y, cfg.radius, kTol);
+        }
+    }
+    CHECK_NEAR(p.x, cfg.radius, kTol);         // a full lap after 4 s
+    CHECK_NEAR(p.y, 0.0, kTol);
+}
+
+static void test_handsim_same_point() {
+    HandConfig cfg;
+    cfg.noise_sigma = 0;
+
+    SurgeonHand hand1(cfg);
+    SurgeonHand hand2(cfg);
+
+    hand1.step(0.01);
+    for (int i = 0; i < 10; i++) hand2.step(0.001);
+
+    Point p1, p2;
+    bool e1, e2;
+    hand1.latest(p1, e1);
+    hand2.latest(p2, e2);
+    CHECK_NEAR(p1.x, p2.x, kTol);
+    CHECK_NEAR(p1.y, p2.y, kTol);
+    CHECK(e1 == e2);
+}
+
+// The hand strays from the intended circle by the tremor amplitude, no more and no less.
+static void test_handsim_compare() {
+    HandConfig cfg;
+    cfg.noise_sigma = 0;
+    SurgeonHand hand(cfg);
+
+    double peak_x = 0.0, peak_y = 0.0;
+    for (int i = 0; i < 4000; i++) {
+        hand.step(dt);
+        Point p{};
+        bool e = false;
+        hand.latest(p, e);
+        const Point want = hand.intended();
+        peak_x = std::max(peak_x, std::abs(p.x - want.x));
+        peak_y = std::max(peak_y, std::abs(p.y - want.y));
+    }
+    CHECK_NEAR(peak_x, cfg.tremor_amp, 1e-6);
+    CHECK_NEAR(peak_y, cfg.tremor_amp, 1e-6);
+}
+
 int main() {
     RUN(test_near_rejects_nan);
 
@@ -684,6 +784,12 @@ int main() {
     RUN(test_simarm_brake_release);
     RUN(test_simarm_equal);
     RUN(test_simarm_joints_independent);
+
+    RUN(test_handsim_seed);
+    RUN(test_handsim_latest);
+    RUN(test_handsim_circle);
+    RUN(test_handsim_same_point);
+    RUN(test_handsim_compare);
 
     const int failed = check::failures;
     std::printf("%d failed check(s)\n", failed);
