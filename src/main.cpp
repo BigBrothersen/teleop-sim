@@ -1,5 +1,6 @@
 #include "arm_kinematics.hpp"
 #include "csv_writer.hpp"
+#include "faults.hpp"
 #include "hand_source.hpp"
 #include "joint_plant.hpp"
 #include "pipeline.hpp"
@@ -21,13 +22,9 @@ static std::optional<Scenario> parse_scenario(std::string_view name) {
     return std::nullopt;
 }
 
-// Runs 10 s of simulated time, one CSV row per 1 ms cycle. Returns true when the run has finished.
+// Runs 10 s of simulated time, one CSV row per cycle. Returns true when the run has finished.
+// Every scenario uses the same pipeline: only the arm, the hand or the timing around it changes.
 static bool run_scenario(Scenario scenario, CsvWriter& csv) {
-    if (scenario != Scenario::Nominal) {
-        std::fprintf(stderr, "only the nominal scenario is implemented so far\n");
-        return false;
-    }
-
     // The arm starts at rest on the circle, with the torque that balances its load.
     const PipelineConfig cfg;
     const std::optional<Joints> start = TwoLinkArm(cfg.L1, cfg.L2).ik({0.37, 0.20}, {0.0, 1.0});
@@ -38,15 +35,25 @@ static bool run_scenario(Scenario scenario, CsvWriter& csv) {
     Joint joint1{0.01, 0.05, 1.0}, joint2{0.01, 0.05, 1.0};     // inertia, friction, load
     joint1.theta = start->q1;
     joint2.theta = start->q2;
-    SimArmIO arm({joint1, joint2}, {1.0, 1.0}, false);
+    SimArmIO sim_arm({joint1, joint2}, {1.0, 1.0}, false);
+    FaultyArmIO nan_arm(sim_arm);
 
-    SurgeonHand hand{HandConfig{}};
-    hand.set_engaged(true);
-    Pipeline pipeline(arm, hand, *start, cfg);
+    SurgeonHand surgeon{HandConfig{}};
+    surgeon.set_engaged(true);
+    FaultyHand drifting_hand(surgeon);
 
-    for (std::uint64_t tick = 0; tick < 10000; tick++) {
-        // One tick per cycle; the timing columns stay 0 because simulated time is never late.
-        csv.write(pipeline.step({tick, 1, 0.0, 0.0}));
+    ArmIO* arm = &sim_arm;
+    HandSource* hand = &surgeon;
+    if (scenario == Scenario::Nan) arm = &nan_arm;
+    if (scenario == Scenario::Unreachable) hand = &drifting_hand;
+    Pipeline pipeline(*arm, *hand, *start, cfg);
+
+    std::uint64_t elapsed = 1;                  // ticks since the previous cycle
+    for (std::uint64_t tick = 0; tick < 10000; tick += elapsed) {
+        // The two timing columns stay 0: they are measured on the real 1 kHz loop only.
+        csv.write(pipeline.step({tick, elapsed, 0.0, 0.0}));
+        elapsed = 1;
+        if (scenario == Scenario::Stall) elapsed += missed_after(tick);
     }
     return true;
 }

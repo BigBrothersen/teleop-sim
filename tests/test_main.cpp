@@ -11,6 +11,7 @@
 #include "teleop_mapper.hpp"
 #include "pipeline.hpp"
 #include "safety.hpp"
+#include "faults.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
@@ -857,12 +859,12 @@ static void test_mapper_tremor() {
 // Fakes: the test sets what the sensor and the hand report, and sees what the pipeline did.
 struct FakeArm : ArmIO {
     Joints q{};
-    bool valid = true;
+    bool valid = true, brakes = false;
     std::array<double, 2> torque{};
     double time = 0.0;
     bool read(Joints& measured) override { measured = q; return valid; }
     void write(const std::array<double, 2>& torque_nm) override { torque = torque_nm; }
-    void set_brakes(bool) override {}
+    void set_brakes(bool on) override { brakes = on; }
     void step(double seconds) override { time += seconds; }
 };
 
@@ -1122,6 +1124,122 @@ static void test_pipeline_log() {
     CHECK(r.tau2 == arm.torque[1]);
 }
 
+// read() returns true, but joint 2 is NaN for 2 cycles: freeze, then carry on.
+static void test_pipeline_nan_short() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    Pipeline pipe(arm, hand, arm.q);
+    LogRecord before{}, r{};
+    std::uint64_t k = 0;
+    for (; k < 10; k++) before = pipe.step(cycle(k));
+
+    const double good = arm.q.q2;
+    arm.q.q2 = kNan;
+    for (int i = 0; i < 2; i++) {
+        r = pipe.step(cycle(k++));
+        CHECK(in_state(r, State::Holding));
+        CHECK(r.fault_flags == ERR_BAD_SENSOR_READING);
+        CHECK(biggest_move(r, before) == 0.0);
+        CHECK(arm.torque[0] == before.tau1);
+        CHECK(arm.torque[1] == before.tau2);
+    }
+    arm.q.q2 = good;
+    r = pipe.step(cycle(k));
+    CHECK(in_state(r, State::Following));
+    CHECK(r.fault_flags == ERR_NONE);
+}
+
+// NaN for 10 cycles: Safehold with the brakes on from the 4th, and still so after the sensor recovers.
+static void test_pipeline_nan_long() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    Pipeline pipe(arm, hand, arm.q);
+    LogRecord r{};
+    std::uint64_t k = 0;
+    for (; k < 10; k++) pipe.step(cycle(k));
+
+    const double good = arm.q.q2;
+    arm.q.q2 = kNan;
+    for (int bad = 1; bad <= 10; bad++) {
+        r = pipe.step(cycle(k++));
+        CHECK(in_state(r, bad <= 3 ? State::Holding : State::Safehold));
+        CHECK(arm.brakes == (bad > 3));
+        CHECK(std::isfinite(r.tau1) && std::isfinite(r.tau2));
+    }
+    arm.q.q2 = good;
+    r = pipe.step(cycle(k));
+    CHECK(in_state(r, State::Safehold));
+    CHECK(arm.brakes);
+}
+
+// 9 missed cycles while the arm is moving. The D filter is off, because it would hide the torque
+// spike: a PID that used a fixed 1 ms here would change joint 2's torque by 0.8 N m.
+static void test_pipeline_stall() {
+    SimArmIO arm = sim_arm(1.0);
+    SurgeonHand hand{HandConfig{}};
+    hand.set_engaged(true);
+    PipelineConfig cfg;
+    cfg.pid.d_alpha = 1.0;
+    Pipeline pipe(arm, hand, start_pose(), cfg);
+    LogRecord before{};
+    for (std::uint64_t k = 0; k <= 5000; k++) before = pipe.step(cycle(k));
+
+    const LogRecord r = pipe.step(cycle(5010, 10));
+    CHECK(in_state(r, State::Safehold));
+    CHECK(r.fault_flags == ERR_MISSED_CYCLES);
+    CHECK_NEAR(r.tau1, before.tau1, 0.2);
+    CHECK_NEAR(r.tau2, before.tau2, 0.2);
+}
+
+// The arm moved 0.1 rad while the sensor was dead: after the reset it must hold where it is now.
+static void test_pipeline_reset() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    Pipeline pipe(arm, hand, arm.q);
+    std::uint64_t k = 0;
+    for (; k < 10; k++) pipe.step(cycle(k));
+
+    arm.valid = false;
+    for (int i = 0; i < 4; i++) pipe.step(cycle(k++));
+    CHECK(!pipe.reset());                       // the sensor is still dead
+
+    arm.valid = true;
+    arm.q.q1 += 0.1;
+    pipe.step(cycle(k++));
+    CHECK(!pipe.reset());                       // the pedal is still pressed
+
+    hand.pedal = false;
+    pipe.step(cycle(k++));
+    CHECK(arm.brakes);
+    CHECK(pipe.reset());
+    const LogRecord r = pipe.step(cycle(k));
+    CHECK(in_state(r, State::Ready));
+    CHECK(!arm.brakes);
+    CHECK_NEAR(r.q1_cmd, arm.q.q1, kTol);
+    CHECK_NEAR(r.q2_cmd, arm.q.q2, kTol);
+    CHECK_NEAR(r.tau1, 1.0, kTol);              // the feedforward alone: no error, no old integral
+    CHECK_NEAR(r.tau2, 1.0, kTol);
+}
+
+// The arm can reach (0.505, 0.10), but the box forbids it: only the workspace check can refuse this.
+static void test_pipeline_outside_box() {
+    FakeArm arm;
+    arm.q = start_pose();
+    FakeHand hand;
+    Pipeline pipe(arm, hand, arm.q);
+    LogRecord r = pipe.step(cycle(0));
+    hand.pos = {0.405, -0.30};                  // 3 x the tip movement from (0.37, 0.20)
+    for (std::uint64_t k = 1; k <= 200; k++) r = pipe.step(cycle(k));
+    CHECK_NEAR(r.target_x, 0.505, kTol);
+    CHECK_NEAR(r.target_y, 0.10, kTol);
+    CHECK(TwoLinkArm(0.30, 0.25).ik({r.target_x, r.target_y}, arm.q).has_value());
+    CHECK(in_state(r, State::Holding));
+    CHECK(r.fault_flags == ERR_TARGET_UNREACHABLE);
+}
+
 Workspace ws_base(0.3, 0.25, radians(150));
 
 struct Point_Valid {
@@ -1193,6 +1311,148 @@ static void test_workspace() {
     }
 }
 
+static void test_safety_monitor_start() {
+    SafetyMonitor monitor;
+    CHECK(monitor.state() == State::Ready);
+    monitor.target_result(true);
+    CHECK(monitor.state() == State::Ready);
+    CHECK(monitor.flags() == ERR_NONE);
+    CHECK(monitor.brakes_needed() == false);
+}
+
+static void test_safety_monitor_pedal() {
+    SafetyMonitor monitor;
+    monitor.engaged();
+    CHECK(monitor.state() == State::Following);
+    monitor.pedal_released();
+    CHECK(monitor.state() == State::Ready);
+}
+
+static void test_safety_monitor_target() {
+    SafetyMonitor monitor;
+    monitor.engaged();
+    monitor.target_result(false);
+    CHECK(monitor.state() == State::Holding);
+    CHECK(monitor.flags() == ERR_TARGET_UNREACHABLE);
+    monitor.check_cycle(true, 1, {0.1, 1.0});
+    CHECK(monitor.flags() == ERR_NONE);
+    monitor.target_result(true);
+    CHECK(monitor.state() == State::Following);
+}
+
+static const Joints pose{0.1, 1.0};             // any valid reading, far from the limits
+
+// A monitor that has had one good cycle and is Following.
+static SafetyMonitor following() {
+    SafetyMonitor monitor;
+    monitor.check_cycle(true, 1, pose);
+    monitor.engaged();
+    return monitor;
+}
+
+// Up to 3 bad readings in a row only freeze the arm, and one good reading starts the count again.
+static void test_safety_monitor_three_bad() {
+    SafetyMonitor monitor = following();
+    for (int i = 0; i < 3; i++) {
+        monitor.check_cycle(false, 1, pose);
+        monitor.target_result(false);
+        CHECK(monitor.state() == State::Holding);
+        CHECK(monitor.flags() == ERR_BAD_SENSOR_READING);
+        CHECK(!monitor.brakes_needed());
+    }
+    monitor.check_cycle(true, 1, pose);
+    monitor.target_result(true);
+    CHECK(monitor.state() == State::Following);
+    monitor.check_cycle(false, 1, pose);
+    CHECK(monitor.state() != State::Safehold);
+}
+
+// The 4th bad reading is a dead sensor. A good reading afterwards must not resume by itself.
+static void test_safety_monitor_four_bad() {
+    SafetyMonitor monitor = following();
+    for (int i = 0; i < 4; i++) monitor.check_cycle(false, 1, pose);
+    CHECK(monitor.state() == State::Safehold);
+    CHECK(monitor.brakes_needed());
+    monitor.check_cycle(true, 1, pose);
+    CHECK(monitor.state() == State::Safehold);
+    CHECK(monitor.brakes_needed());
+}
+
+static void test_safety_monitor_dead_in_ready() {
+    SafetyMonitor monitor;
+    for (int i = 0; i < 4; i++) monitor.check_cycle(false, 1, pose);
+    CHECK(monitor.state() == State::Safehold);
+    CHECK(monitor.brakes_needed());
+}
+
+// 3 elapsed ticks are 2 missed cycles, which is tolerated; 4 are 3 missed cycles.
+static void test_safety_monitor_missed_cycles() {
+    SafetyMonitor monitor = following();
+    monitor.check_cycle(true, 3, pose);
+    CHECK(monitor.state() == State::Following);
+    monitor.check_cycle(true, 4, pose);
+    CHECK(monitor.state() == State::Safehold);
+    CHECK(monitor.flags() == ERR_MISSED_CYCLES);
+    CHECK(!monitor.brakes_needed());            // the sensor works, so the PID can hold the arm
+}
+
+static void test_safety_monitor_joint_limit() {
+    const double inside = radians(149), outside = radians(151);
+    SafetyMonitor allowed = following();
+    allowed.check_cycle(true, 1, {inside, -inside});
+    CHECK(allowed.state() == State::Following);
+
+    const std::vector<Joints> beyond = {{outside, 0}, {-outside, 0}, {0, outside}, {0, -outside}};
+    for (const Joints &q : beyond) {
+        SafetyMonitor monitor = following();
+        monitor.check_cycle(true, 1, q);
+        CHECK(monitor.state() == State::Safehold);
+        CHECK(monitor.flags() == ERR_JOINT_LIMIT_EXCEEDED);
+        CHECK(!monitor.reset(false));
+    }
+}
+
+// Only a manual reset leaves Safehold, so none of these calls may.
+static void test_safety_monitor_safehold_stays() {
+    SafetyMonitor monitor = following();
+    monitor.check_cycle(true, 4, pose);
+    monitor.pedal_released();
+    CHECK(monitor.state() == State::Safehold);
+    monitor.engaged();
+    CHECK(monitor.state() == State::Safehold);
+    monitor.target_result(true);
+    CHECK(monitor.state() == State::Safehold);
+    monitor.target_result(false);
+    CHECK(monitor.state() == State::Safehold);
+}
+
+// Safehold starts with a working sensor, which then dies: the brakes must still come on.
+static void test_safety_monitor_late_brakes() {
+    SafetyMonitor monitor = following();
+    monitor.check_cycle(true, 4, pose);
+    for (int i = 0; i < 3; i++) monitor.check_cycle(false, 1, pose);
+    CHECK(!monitor.brakes_needed());
+    monitor.check_cycle(false, 1, pose);
+    CHECK(monitor.brakes_needed());
+}
+
+static void test_safety_monitor_reset() {
+    SafetyMonitor monitor = following();
+    CHECK(!monitor.reset(false));               // not in Safehold
+    CHECK(monitor.state() == State::Following);
+
+    for (int i = 0; i < 4; i++) monitor.check_cycle(false, 1, pose);
+    CHECK(!monitor.reset(false));               // the sensor is still dead
+    monitor.check_cycle(true, 1, pose);
+    CHECK(!monitor.reset(true));                // the pedal is pressed
+    CHECK(monitor.state() == State::Safehold);
+    CHECK(monitor.brakes_needed());
+
+    CHECK(monitor.reset(false));
+    CHECK(monitor.state() == State::Ready);
+    CHECK(!monitor.brakes_needed());
+}
+
 // Every column must sit under its own name, or the plots would silently show the wrong signal.
 static void test_csv_writer() {
     const auto dir = std::filesystem::temp_directory_path() / "teleop_sim_csv_test";
@@ -1232,80 +1492,256 @@ static void test_csv_writer() {
     std::filesystem::remove_all(dir);
 }
 
+// ---------------------------------------------------------------- faults
+
+// Compared with a plain arm that gets the same commands, only joint 2 on the 12 bad ticks may differ.
+// The loop misses 9 ticks after tick 5000, so the wrapper must count time and not calls.
+static void test_faulty_arm() {
+    SimArmIO plain = sim_arm(1.0), wrapped = sim_arm(1.0);
+    FaultyArmIO faulty(wrapped);
+
+    int bad_ticks = 0;
+    std::uint64_t elapsed = 1;
+    for (std::uint64_t tick = 0; tick < 10000; tick += elapsed) {
+        for (ArmIO* arm : {static_cast<ArmIO*>(&plain), static_cast<ArmIO*>(&faulty)}) {
+            arm->write({1.01, 0.99});
+            arm->set_brakes(tick >= 8000);
+            arm->step(static_cast<double>(elapsed) * dt);
+        }
+        Joints want{}, got{};
+        CHECK(plain.read(want));
+        CHECK(faulty.read(got));                // the sensor claims to be fine, even when it is not
+        const bool bad = (tick >= 3000 && tick <= 3001) || (tick >= 6000 && tick <= 6009);
+        CHECK(got.q1 == want.q1);
+        CHECK(bad ? std::isnan(got.q2) : got.q2 == want.q2);
+        if (std::isnan(got.q2)) bad_ticks++;
+        elapsed = 1 + missed_after(tick);
+    }
+    CHECK(bad_ticks == 12);
+}
+
+// A sensor that already reports a failure must not look healthy through the wrapper.
+static void test_faulty_arm_keeps_failure() {
+    FakeArm arm;
+    arm.valid = false;
+    FaultyArmIO faulty(arm);
+    faulty.step(dt);
+    Joints q{};
+    CHECK(!faulty.read(q));
+}
+
+// The drift is added to x only: 0 at 3 s, 0.75 m at 5 s, 0 again at 7 s, and never a jump.
+static void test_faulty_hand() {
+    SurgeonHand plain{HandConfig{}}, wrapped{HandConfig{}};
+    FaultyHand faulty(wrapped);
+    double before = 0.0, peak = 0.0, peak_time = 0.0, biggest_jump = 0.0;
+    for (int k = 1; k <= 10000; k++) {
+        plain.step(dt);
+        faulty.step(dt);
+        wrapped.set_engaged(k % 2 == 0);
+        Point want{}, got{};
+        bool engaged = false, ignored = false;
+        CHECK(plain.latest(want, ignored));
+        CHECK(faulty.latest(got, engaged));
+        CHECK(engaged == (k % 2 == 0));
+        CHECK(got.y == want.y);
+        const double drift = got.x - want.x;
+        if (k < 3000 || k > 7000) CHECK(drift == 0.0);
+        biggest_jump = std::max(biggest_jump, std::abs(drift - before));
+        if (drift > peak) { peak = drift; peak_time = k * dt; }
+        before = drift;
+    }
+    CHECK_NEAR(peak, 0.75, 1e-6);
+    CHECK_NEAR(peak_time, 5.0, 0.002);
+    CHECK(biggest_jump < 0.001);                // m per tick
+}
+
+// ---------------------------------------------------------------- fault scenarios
+
+// Runs 10 s like run_scenario() in main.cpp and returns one record per cycle.
+static std::vector<LogRecord> run_10s(ArmIO& arm, HandSource& hand, bool stall = false) {
+    Pipeline pipe(arm, hand, start_pose());
+    std::vector<LogRecord> log;
+    std::uint64_t elapsed = 1;
+    for (std::uint64_t tick = 0; tick < 10000; tick += elapsed) {
+        log.push_back(pipe.step(cycle(tick, elapsed)));
+        elapsed = 1 + (stall ? missed_after(tick) : 0);
+    }
+    return log;
+}
+
+// The tick and the new state, for every record whose state differs from the one before.
+static std::vector<std::pair<std::uint64_t, State>> state_changes(const std::vector<LogRecord>& log) {
+    std::vector<std::pair<std::uint64_t, State>> changes;
+    for (std::size_t i = 0; i < log.size(); i++) {
+        if (i == 0 || log[i].state != log[i - 1].state) {
+            changes.push_back({log[i].tick, static_cast<State>(log[i].state)});
+        }
+    }
+    return changes;
+}
+
+// The target leaves the workspace at about 4 s: hold still, then catch up at no more than 3 rad/s.
+static void test_scenario_unreachable() {
+    SimArmIO arm = sim_arm(1.0);
+    SurgeonHand surgeon{HandConfig{}};
+    surgeon.set_engaged(true);
+    FaultyHand hand(surgeon);
+    const std::vector<LogRecord> log = run_10s(arm, hand);
+
+    const auto changes = state_changes(log);
+    CHECK(changes.size() == 3);
+    if (changes.size() != 3) return;
+    CHECK(changes[0].second == State::Following);
+    CHECK(changes[1].second == State::Holding);
+    CHECK(changes[2].second == State::Following);
+    CHECK(changes[1].first >= 3900 && changes[1].first <= 4200);
+    CHECK(changes[2].first > 5000 && changes[2].first < 7000);
+
+    for (std::size_t i = 1; i < log.size(); i++) {
+        const bool holding = in_state(log[i], State::Holding);
+        CHECK(log[i].fault_flags == (holding ? ERR_TARGET_UNREACHABLE : ERR_NONE));
+        CHECK(biggest_move(log[i], log[i - 1]) <= (holding ? 0.0 : 3.0 * dt + kTol));
+    }
+    const LogRecord& last = log.back();         // caught up again
+    CHECK(std::hypot(last.tip_x - last.target_x, last.tip_y - last.target_y) < 0.001);
+}
+
+// 2 bad readings: hold and carry on. 10 bad readings: SafeHold with the brakes on from the 4th.
+static void test_scenario_nan() {
+    SimArmIO sim = sim_arm(1.0);
+    FaultyArmIO arm(sim);
+    SurgeonHand hand{HandConfig{}};
+    hand.set_engaged(true);
+    const std::vector<LogRecord> log = run_10s(arm, hand);
+
+    const std::vector<std::pair<std::uint64_t, State>> want = {
+        {0, State::Following}, {3000, State::Holding}, {3002, State::Following},
+        {6000, State::Holding}, {6003, State::Safehold}};
+    CHECK(state_changes(log) == want);
+    CHECK(log.size() == 10000);
+    for (const LogRecord& r : log) CHECK(std::isfinite(r.tau1) && std::isfinite(r.tau2));
+    CHECK(log[6010].q1 == log.back().q1);       // the sensor is back, and the brakes hold the arm
+    CHECK(log[6010].q2 == log.back().q2);
+}
+
+// 9 missed ticks after tick 5000: SafeHold on the next cycle, which is tick 5010, and the arm stays there.
+static void test_scenario_stall() {
+    SimArmIO arm = sim_arm(1.0);
+    SurgeonHand hand{HandConfig{}};
+    hand.set_engaged(true);
+    const std::vector<LogRecord> log = run_10s(arm, hand, true);
+
+    const std::vector<std::pair<std::uint64_t, State>> want = {
+        {0, State::Following}, {5010, State::Safehold}};
+    CHECK(state_changes(log) == want);
+    CHECK(log.size() == 9991);
+    const LogRecord& late = log[5001];          // tick 5010
+    const LogRecord& last = log.back();
+    CHECK(late.fault_flags == ERR_MISSED_CYCLES);   // flags describe one cycle; the state stays
+    CHECK(last.q1_cmd == late.q1_cmd && last.q2_cmd == late.q2_cmd);
+    CHECK_NEAR(last.q1, last.q1_cmd, 0.001);
+    CHECK_NEAR(last.q2, last.q2_cmd, 0.001);
+}
+
 int main() {
     RUN(test_workspace);
+    RUN(test_safety_monitor_start);
+    RUN(test_safety_monitor_pedal);
+    RUN(test_safety_monitor_target);
+    RUN(test_safety_monitor_three_bad);
+    RUN(test_safety_monitor_four_bad);
+    RUN(test_safety_monitor_dead_in_ready);
+    RUN(test_safety_monitor_missed_cycles);
+    RUN(test_safety_monitor_joint_limit);
+    RUN(test_safety_monitor_safehold_stays);
+    RUN(test_safety_monitor_late_brakes);
+    RUN(test_safety_monitor_reset);
 
-    // RUN(test_near_rejects_nan);
+    RUN(test_near_rejects_nan);
 
-    // RUN(test_round_trip);
-    // RUN(test_continuity);
-    // RUN(test_jacobian);
-    // RUN(test_guard);
+    RUN(test_round_trip);
+    RUN(test_continuity);
+    RUN(test_jacobian);
+    RUN(test_guard);
 
-    // RUN(test_pid_step_response);
-    // RUN(test_pid_anti_windup);
-    // RUN(test_pid_windup_without_guard);
-    // RUN(test_pid_bad_measured);
-    // RUN(test_pid_bad_target);
-    // RUN(test_pid_bad_dt);
-    // RUN(test_pid_first_call_bad);
-    // RUN(test_pid_nan_gap_derivative);
-    // RUN(test_pid_d_filter);
-    // RUN(test_pid_reset);
-    // RUN(test_pid_feedforward);
-    // RUN(test_pid_stall_time);
+    RUN(test_pid_step_response);
+    RUN(test_pid_anti_windup);
+    RUN(test_pid_windup_without_guard);
+    RUN(test_pid_bad_measured);
+    RUN(test_pid_bad_target);
+    RUN(test_pid_bad_dt);
+    RUN(test_pid_first_call_bad);
+    RUN(test_pid_nan_gap_derivative);
+    RUN(test_pid_d_filter);
+    RUN(test_pid_reset);
+    RUN(test_pid_feedforward);
+    RUN(test_pid_stall_time);
 
-    // RUN(test_filter_moving_average);
-    // RUN(test_filter_cancel_tremor);
-    // RUN(test_filter_cancel_tremor2);
-    // RUN(test_ramp);
-    // RUN(test_filter_reset);
-    // RUN(test_filter_ema_10hz);
-    // RUN(test_filter_first_sample);
+    RUN(test_filter_moving_average);
+    RUN(test_filter_cancel_tremor);
+    RUN(test_filter_cancel_tremor2);
+    RUN(test_ramp);
+    RUN(test_filter_reset);
+    RUN(test_filter_ema_10hz);
+    RUN(test_filter_first_sample);
 
-    // RUN(test_spsc_pop_from_empty);
-    // RUN(test_spsc_full);
-    // RUN(test_spsc_fifo);
-    // RUN(test_spsc_wraparound);
-    // RUN(test_spsc_threads);
+    RUN(test_spsc_pop_from_empty);
+    RUN(test_spsc_full);
+    RUN(test_spsc_fifo);
+    RUN(test_spsc_wraparound);
+    RUN(test_spsc_threads);
 
-    // RUN(test_periodic_loop_normal_run);
-    // RUN(test_periodic_loop_stall);
-    // RUN(test_periodic_loop_stop);
-    // RUN(test_periodic_loop_bad_config);
+    RUN(test_periodic_loop_normal_run);
+    RUN(test_periodic_loop_stall);
+    RUN(test_periodic_loop_stop);
+    RUN(test_periodic_loop_bad_config);
 
-    // RUN(test_simarm_under_load);
-    // RUN(test_simarm_brake);
-    // RUN(test_simarm_brake_release);
-    // RUN(test_simarm_equal);
-    // RUN(test_simarm_joints_independent);
+    RUN(test_simarm_under_load);
+    RUN(test_simarm_brake);
+    RUN(test_simarm_brake_release);
+    RUN(test_simarm_equal);
+    RUN(test_simarm_joints_independent);
 
-    // RUN(test_handsim_seed);
-    // RUN(test_handsim_latest);
-    // RUN(test_handsim_circle);
-    // RUN(test_handsim_same_point);
-    // RUN(test_handsim_compare);
+    RUN(test_handsim_seed);
+    RUN(test_handsim_latest);
+    RUN(test_handsim_circle);
+    RUN(test_handsim_same_point);
+    RUN(test_handsim_compare);
 
-    // RUN(test_mapper_no_jump);
-    // RUN(test_mapper_scale);
-    // RUN(test_mapper_reengage);
-    // RUN(test_mapper_bad_hand);
-    // RUN(test_mapper_bad_engage);
-    // RUN(test_mapper_tremor);
+    RUN(test_mapper_no_jump);
+    RUN(test_mapper_scale);
+    RUN(test_mapper_reengage);
+    RUN(test_mapper_bad_hand);
+    RUN(test_mapper_bad_engage);
+    RUN(test_mapper_tremor);
 
-    // RUN(test_pipeline_nominal);
-    // RUN(test_pipeline_pid_settings);
-    // RUN(test_pipeline_ready_holds);
-    // RUN(test_pipeline_clutch);
-    // RUN(test_pipeline_unreachable);
-    // RUN(test_pipeline_elapsed_time);
-    // RUN(test_pipeline_joint_limit);
-    // RUN(test_pipeline_bad_reading);
-    // RUN(test_pipeline_engage_refused);
-    // RUN(test_pipeline_no_fresh_hand);
-    // RUN(test_pipeline_log);
+    RUN(test_pipeline_nominal);
+    RUN(test_pipeline_pid_settings);
+    RUN(test_pipeline_ready_holds);
+    RUN(test_pipeline_clutch);
+    RUN(test_pipeline_unreachable);
+    RUN(test_pipeline_elapsed_time);
+    RUN(test_pipeline_joint_limit);
+    RUN(test_pipeline_bad_reading);
+    RUN(test_pipeline_engage_refused);
+    RUN(test_pipeline_no_fresh_hand);
+    RUN(test_pipeline_log);
+    RUN(test_pipeline_nan_short);
+    RUN(test_pipeline_nan_long);
+    RUN(test_pipeline_stall);
+    RUN(test_pipeline_reset);
+    RUN(test_pipeline_outside_box);
 
-    // RUN(test_csv_writer);
+    RUN(test_faulty_arm);
+    RUN(test_faulty_arm_keeps_failure);
+    RUN(test_faulty_hand);
+
+    RUN(test_scenario_unreachable);
+    RUN(test_scenario_nan);
+    RUN(test_scenario_stall);
+
+    RUN(test_csv_writer);
 
     const int failed = check::failures;
     std::printf("%d failed check(s)\n", failed);

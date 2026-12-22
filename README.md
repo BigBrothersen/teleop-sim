@@ -1,7 +1,7 @@
 # teleop-sim
 
-A simulation of a teleoperated two-link robot arm in C++17. Work in progress: the build and the
-test harness are in place, and the scenarios are not implemented yet.
+A simulation of a teleoperated two-link robot arm in C++17. Work in progress: the four
+scenarios (`nominal`, `unreachable`, `nan`, `stall`) run in simulated time.
 
 ## Build and test
 
