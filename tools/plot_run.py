@@ -94,7 +94,7 @@ def plot_error(d, run, out):
     target_err = np.hypot(d["tip_x"] - d["target_x"], d["tip_y"] - d["target_y"]) * 1e3
 
     fig, ax = plt.subplots(figsize=(11, 4.8))
-    if run != "unreachable":             # there the hand leaves the circle on purpose
+    if not run.startswith("unreachable"):             # there the hand leaves the circle on purpose
         ix, iy = intended_path(t)
         path_err = np.hypot(d["tip_x"] - ix, d["tip_y"] - iy) * 1e3
         path_rms = rms(path_err, t, d["state"])

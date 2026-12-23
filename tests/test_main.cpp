@@ -12,6 +12,7 @@
 #include "pipeline.hpp"
 #include "safety.hpp"
 #include "faults.hpp"
+#include "logger.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,10 +20,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
+#include <new>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -35,6 +39,30 @@ constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
 static std::mt19937 gen(42);   // fixed seed, so a failure can be reproduced
+
+// ---------------------------------------------------------------- allocation counter
+
+// Replaces operator new for the whole test program. It counts only while a thread turns it on,
+// so other threads and the test's own setup do not show up.
+static thread_local bool counting = false;
+static thread_local long allocations = 0;
+
+[[gnu::noinline]] void* operator new(std::size_t size) {
+    if (counting) allocations++;
+    if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+template <class F>
+static long count_allocations(F work) {
+    allocations = 0;
+    counting = true;
+    work();
+    counting = false;
+    return allocations;
+}
 
 // ---------------------------------------------------------------- harness
 
@@ -1240,6 +1268,47 @@ static void test_pipeline_outside_box() {
     CHECK(r.fault_flags == ERR_TARGET_UNREACHABLE);
 }
 
+// Everything the control thread does, in every state: Following, Holding, SafeHold and a reset.
+// The last part runs on the real loop, whose own code must not allocate either.
+static void test_control_thread_never_allocates() {
+    CHECK(count_allocations([] { ::operator delete(::operator new(8)); }) == 1);    // the counter works
+
+    auto queue = std::make_unique<SpscQueue<LogRecord, 1024>>();
+    for (const bool nan : {false, true}) {
+        SimArmIO sim = sim_arm(1.0);
+        FaultyArmIO nan_arm(sim);
+        SurgeonHand surgeon{HandConfig{}};
+        surgeon.set_engaged(true);
+        FaultyHand drifting(surgeon);
+        ArmIO& arm = nan ? static_cast<ArmIO&>(nan_arm) : sim;
+        HandSource& hand = nan ? static_cast<HandSource&>(surgeon) : drifting;
+        Pipeline pipe(arm, hand, start_pose());
+
+        bool reset_done = false, seen[4] = {};
+        CHECK(count_allocations([&] {
+            for (std::uint64_t tick = 0; tick < 10000; tick++) {
+                if (tick == 9000) surgeon.set_engaged(false);
+                if (tick == 9500) reset_done = pipe.reset();
+                const LogRecord r = pipe.step(cycle(tick));
+                seen[r.state] = true;
+                queue->try_push(r);             // full after 1,024 records: dropping must not allocate
+            }
+        }) == 0);
+        CHECK(reset_done == nan);
+        CHECK(seen[0] && seen[1] && seen[2] && seen[3] == nan);
+    }
+    CHECK(queue->get_dropped() == 20000 - 1024);
+
+    SimArmIO arm = sim_arm(1.0);
+    SurgeonHand hand{HandConfig{}};
+    hand.set_engaged(true);
+    Pipeline pipe(arm, hand, start_pose());
+    PeriodicLoop loop(std::chrono::microseconds(1000), 200,
+        [&](const CycleInfo& c) { queue->try_push(pipe.step(c)); });
+    CHECK(count_allocations([&] { loop.run(); }) == 0);
+    CHECK(loop.get_executed() == 200);
+}
+
 Workspace ws_base(0.3, 0.25, radians(150));
 
 struct Point_Valid {
@@ -1644,6 +1713,52 @@ static void test_scenario_stall() {
     CHECK_NEAR(last.q2, last.q2_cmd, 0.001);
 }
 
+// ---------------------------------------------------------------- Logger
+
+// Records are pushed with no pauses, so the queue overflows: every one must be written or counted
+// as dropped, never lost silently.
+static void test_logger_threads() {
+    const auto dir = std::filesystem::temp_directory_path() / "teleop_sim_logger_test";
+    auto queue = std::make_unique<SpscQueue<LogRecord, 1024>>();
+    CsvWriter csv(dir / "threads.csv");
+    CHECK(csv.is_open());
+    Logger logger(*queue, csv);
+
+    std::thread reader([&] { logger.run(); });
+    std::thread producer([&] {
+        for (std::uint64_t tick = 0; tick < 10000; tick++) {
+            LogRecord r{};
+            r.tick = tick;
+            queue->try_push(r);
+        }
+        logger.finish();
+    });
+    producer.join();
+    reader.join();
+    CHECK(logger.written() + queue->get_dropped() == 10000);
+    CHECK(csv.close());
+    std::filesystem::remove_all(dir);
+}
+
+// finish() comes before run(): the records already in the queue must still reach the file.
+static void test_logger_empties_queue_at_end() {
+    const auto dir = std::filesystem::temp_directory_path() / "teleop_sim_logger_end_test";
+    auto queue = std::make_unique<SpscQueue<LogRecord, 1024>>();
+    CsvWriter csv(dir / "end.csv");
+    Logger logger(*queue, csv);
+    for (int i = 0; i < 100; i++) CHECK(queue->try_push(LogRecord{}));
+    logger.finish();
+    logger.run();
+    CHECK(logger.written() == 100);
+    CHECK(csv.close());
+
+    std::ifstream in(dir / "end.csv");
+    int lines = 0;
+    for (std::string line; std::getline(in, line);) lines++;
+    CHECK(lines == 101);                        // the header and 100 rows
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     RUN(test_workspace);
     RUN(test_safety_monitor_start);
@@ -1740,6 +1855,11 @@ int main() {
     RUN(test_scenario_unreachable);
     RUN(test_scenario_nan);
     RUN(test_scenario_stall);
+
+    RUN(test_control_thread_never_allocates);
+
+    RUN(test_logger_threads);
+    RUN(test_logger_empties_queue_at_end);
 
     RUN(test_csv_writer);
 
