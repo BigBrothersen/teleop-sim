@@ -65,7 +65,6 @@ class PeriodicLoop {
             }
         }
         void print_stats() const {
-            // not real-time: copying and sorting is fine here
             std::printf("executed %zu, overruns %zu, skipped periods %zu\n",
                         executed_, overruns_, skipped_);
             print_one("wake-up lateness", lateness_us_);
